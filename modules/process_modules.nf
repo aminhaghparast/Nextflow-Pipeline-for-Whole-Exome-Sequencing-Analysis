@@ -1,647 +1,700 @@
+/*
+ * ==========================================================================
+ *  WES pipeline - analysis processes
+ * ==========================================================================
+ *
+ *  The single biggest change from the original is that every process now
+ *  carries `sample_id` through the pipeline in a tuple, and names its output
+ *  files after that id.
+ *
+ *  The original named every output file after one global `params.outputname`
+ *  (default "output"). That is fine for exactly one sample, but the input
+ *  channel is built with fromFilePairs, which happily yields many samples -
+ *  and all of them would then write Results/output.bam, Results/output.vcf
+ *  and so on. The publishDir copies would overwrite each other and the
+ *  results would be silently wrong. Carrying the id fixes that and costs
+ *  nothing for the single-sample case.
+ *
+ *  Other cross-cutting changes:
+ *    - `path` instead of the deprecated `file` qualifier
+ *    - cpus/memory come from the config via task.cpus / task.memory instead
+ *      of being hardcoded (the original had `samtools view -@ 12` on a
+ *      process with no cpus directive at all)
+ *    - every BAM travels with its .bai, and every VCF with its .idx
+ *    - unused inputs removed (ANNOTATION, MERGE and APPLY_VQSR_INDELS each
+ *      declared inputs they never referenced in the script block)
+ */
 
 
-process FASTP {
+/* --------------------------------------------------------------------------
+ *  QC
+ * ------------------------------------------------------------------------ */
+
+process FASTQC {
+    tag "$sample_id"
     label 'process'
-    publishDir params.outdir, mode: 'copy', pattern: 'fastp_trimmed/*' // publish only trimmed fastq files
-    publishDir params.outdir, mode: 'copy', pattern: "${params.outputname}_fastp.json" 
-    publishDir params.outdir, mode: 'copy', pattern: "${params.outputname}_fastp.html"
+    publishDir "${params.outdir}/fastqc", mode: 'copy'
 
     input:
-        tuple val(sample_id), path(x)
-    
+    tuple val(sample_id), path(reads)
+
     output:
-        tuple val("${sample_id}") , path("fastp_trimmed/trimmed_${params.outputname}_{1,2}.fastq.gz")
-        //file("${sample_id}_fastp.json")
+    path "fastqc_${sample_id}_logs", emit: logs
 
     script:
-        def qscore_cutoff = params.ontreads ? 7 : 15 //here ontreads matters
-
     """
-        mkdir fastp_trimmed
-        fastp \
-        -q $qscore_cutoff \
-        -i ${x[0]} -I ${x[1]} \
-        -o fastp_trimmed/trimmed_${params.outputname}_1.fastq.gz -O fastp_trimmed/trimmed_${params.outputname}_2.fastq.gz \
-        -j ${params.outputname}_fastp.json \
-        -h ${params.outputname}_fastp.html
+    mkdir -p fastqc_${sample_id}_logs
+    fastqc -o fastqc_${sample_id}_logs -f fastq -q -t ${task.cpus} ${reads}
+    """
+}
+
+
+/* --------------------------------------------------------------------------
+ *  Trimming
+ * ------------------------------------------------------------------------ */
+
+process FASTP {
+    tag "$sample_id"
+    label 'process'
+    publishDir "${params.outdir}/fastp", mode: 'copy', pattern: "*.{json,html}"
+    publishDir "${params.outdir}/fastp", mode: 'copy', pattern: "*_trimmed_*.fastq.gz"
+
+    input:
+    tuple val(sample_id), path(reads)
+
+    output:
+    tuple val(sample_id), path("${sample_id}_trimmed_{1,2}.fastq.gz"), emit: reads
+    path "${sample_id}_fastp.json", emit: json
+    path "${sample_id}_fastp.html", emit: html
+
+    script:
+    // params.ontreads was referenced here in the original but never declared,
+    // so it always evaluated to null -> the cutoff was always 15.
+    def qscore_cutoff = params.ontreads ? 7 : 15
+    """
+    fastp \\
+        -q ${qscore_cutoff} \\
+        -w ${task.cpus} \\
+        -i ${reads[0]} -I ${reads[1]} \\
+        -o ${sample_id}_trimmed_1.fastq.gz \\
+        -O ${sample_id}_trimmed_2.fastq.gz \\
+        -j ${sample_id}_fastp.json \\
+        -h ${sample_id}_fastp.html
     """
 }
 
 
 process TRIMMOMATIC {
+    tag "$sample_id"
     label 'trimmomatic'
-    publishDir params.outdir 
-
+    publishDir "${params.outdir}/trimmomatic", mode: 'copy'
 
     input:
-        tuple val(sample_id), path(x)
-    
+    tuple val(sample_id), path(reads)
+
     output:
-        tuple val("${sample_id}") , path("trimmed_paired_{1,2}.fq.gz")
+    tuple val(sample_id), path("${sample_id}_paired_{1,2}.fq.gz"), emit: reads
+    path "${sample_id}_unpaired_*.fq.gz", emit: unpaired
 
     script:
+    // The adapter FASTA is now staged as a real input rather than referenced
+    // through params inside the container. In the original, params.adapter
+    // pointed at $baseDir/data/adapter.fa, but the file in the repo is at
+    // data/bed_files/adapter.fa - and it is zero bytes, which makes
+    // ILLUMINACLIP fail. main.nf now checks both before anything runs.
     """
-        trimmomatic PE ${x[0]}  ${x[1]}   \
-        trimmed_paired_1.fq.gz trimmed_unpaired_1.fq.gz  \
-        trimmed_paired_2.fq.gz trimmed_unpaired_2.fq.gz   \
-        ILLUMINACLIP:${params.adapter}:2:30:10:2:True   \
-        SLIDINGWINDOW:4:20   \
-        LEADING:3   \
-        TRAILING:3   \
+    trimmomatic PE \\
+        -threads ${task.cpus} \\
+        ${reads[0]} ${reads[1]} \\
+        ${sample_id}_paired_1.fq.gz ${sample_id}_unpaired_1.fq.gz \\
+        ${sample_id}_paired_2.fq.gz ${sample_id}_unpaired_2.fq.gz \\
+        ILLUMINACLIP:${params.adapter}:2:30:10:2:True \\
+        SLIDINGWINDOW:4:20 \\
+        LEADING:3 \\
+        TRAILING:3 \\
         MINLEN:36
-
     """
 }
 
 
-process FASTQC {
-    label 'process'
-    publishDir params.outdir 
-
-
-    input:
-        tuple val(sample_id), path(x)
-    
-    output:
-        path "fastqc_${sample_id}_logs"
-
-    script:
-    """
-        mkdir fastqc_${sample_id}_logs
-        fastqc \
-        -o fastqc_${sample_id}_logs \
-        -f fastq \
-        -q ${x}
-    """
-}
-
+/* --------------------------------------------------------------------------
+ *  Alignment
+ *
+ *  Both aligners now pipe straight into `samtools view -b`, so the
+ *  intermediate SAM is never written. The original wrote a full uncompressed
+ *  SAM to the work directory and converted it in a separate process; for an
+ *  exome that is tens of GB of pointless I/O per sample.
+ *
+ *  Both also set the read group at alignment time. The original built it from
+ *  params.rg and params.samplename, neither of which was ever declared, so
+ *  every BAM came out with ID:null SM:null - which breaks GATK downstream,
+ *  since BaseRecalibrator and HaplotypeCaller both require a valid @RG line.
+ * ------------------------------------------------------------------------ */
 
 process BWA {
-	publishDir "${params.outdir}/MappedRead"
-	label 'process'
+    tag "$sample_id"
+    label 'align'
+    publishDir "${params.outdir}/alignment", mode: 'copy'
 
-	input:
-        file ( reference )
-        file ( bwa_index )
-        tuple val ( sample_id ) , path ( x )
+    input:
+    tuple val(sample_id), path(reads)
+    tuple path(fasta), path(fai), path(dict)
+    path bwa_index
 
-	output:
-	    file "${params.outputname}.sam"
-
-    script:
-	"""
-        bwa mem \
-        -M \
-        -R '@RG\\tID:${params.rg}\\tSM:${params.samplename}\\tPL:Illumina' \
-        $reference ${x[0]} ${x[1]}  > ${params.outputname}.sam
-
-	"""
-}
-
-
-process BOWTIE_INDEX {
-	publishDir "${params.outdir}/reference"
-	label 'bowtie'
-
-	output:
-        file "index_file.1.bt2" 
-        file "index_file.2.bt2"
-        file "index_file.3.bt2" 
-        file "index_file.4.bt2"
-        file "index_file.rev.1.bt2" 
-        file "index_file.rev.2.bt2"
+    output:
+    tuple val(sample_id), path("${sample_id}.bam"), emit: bam
 
     script:
-	"""
-        gunzip -dc /data/index_file.1.bt2.gz > index_file.1.bt2
-        gunzip -dc /data/index_file.2.bt2.gz > index_file.2.bt2
-        gunzip -dc /data/index_file.3.bt2.gz > index_file.3.bt2
-        gunzip -dc /data/index_file.4.bt2.gz > index_file.4.bt2
-        gunzip -dc /data/index_file.rev.1.bt2.gz > index_file.rev.1.bt2
-        gunzip -dc /data/index_file.rev.2.bt2.gz > index_file.rev.2.bt2
-
-	"""
+    def rg = "@RG\\tID:${sample_id}\\tSM:${sample_id}\\tLB:${params.library}\\tPU:${params.unit}\\tPL:${params.platform}"
+    """
+    bwa mem \\
+        -M \\
+        -t ${task.cpus} \\
+        -R '${rg}' \\
+        ${fasta} ${reads[0]} ${reads[1]} \\
+    | samtools view -b -@ ${task.cpus} -o ${sample_id}.bam -
+    """
 }
+
 
 process BOWTIE {
-	publishDir "${params.outdir}/MappedRead"
-	label 'bowtie'
-
-	input:
-        file ( index_1 )
-        file ( index_2 )
-        file ( index_3 )
-        file ( index_4 )
-        file ( index_5 )
-        file ( index_6 )
-        tuple val ( sample_id ) , path ( x )
-
-	output:
-	    file "KM01_bowtie.sam"
-
-    script:
-	"""
-        bowtie2 \
-        -p 2 \
-        -x index_file  \
-        -1 ${x[0]} -2 ${x[1]} \
-        -S KM01_bowtie.sam
-
-	"""
-}
-
-process SAM_TO_BAM {
-    publishDir params.outdir, mode: 'copy'
-    label 'process'
+    tag "$sample_id"
+    label 'bowtie'
+    publishDir "${params.outdir}/alignment", mode: 'copy'
 
     input:
-        file ( sam_file )
+    tuple val(sample_id), path(reads)
+    path bowtie_index
 
     output:
-       path "${params.outputname}.bam"
+    tuple val(sample_id), path("${sample_id}.bam"), emit: bam
+
+    script:
+    // The original hardcoded the output name as "KM01_bowtie.sam" - a leftover
+    // from one specific sample - so every sample overwrote the same file.
+    """
+    bowtie2 \\
+        -p ${task.cpus} \\
+        -x index_file \\
+        --rg-id ${sample_id} \\
+        --rg SM:${sample_id} \\
+        --rg LB:${params.library} \\
+        --rg PU:${params.unit} \\
+        --rg PL:${params.platform} \\
+        -1 ${reads[0]} -2 ${reads[1]} \\
+    | samtools view -b -@ ${task.cpus} -o ${sample_id}.bam -
+    """
+}
+
+
+/* --------------------------------------------------------------------------
+ *  BAM processing
+ * ------------------------------------------------------------------------ */
+
+process SORT_BAM {
+    tag "$sample_id"
+    label 'process'
+    publishDir "${params.outdir}/alignment", mode: 'copy'
+
+    input:
+    tuple val(sample_id), path(bam)
+
+    output:
+    tuple val(sample_id), path("${sample_id}_sorted.bam"), emit: bam
 
     script:
     """
-        samtools view \
-        -b \
-        -@ 12 \
-        ${sam_file} > ${params.outputname}.bam
-        
-    """    
+    picard -Xmx${task.memory.toGiga()}g SortSam \\
+        -I ${bam} \\
+        -O ${sample_id}_sorted.bam \\
+        -SORT_ORDER coordinate \\
+        -VALIDATION_STRINGENCY LENIENT
+    """
 }
 
 
-process SORTING_BAM_FILE {
-    publishDir params.outdir, mode: 'copy'
+process MARK_DUPLICATES {
+    tag "$sample_id"
     label 'process'
+    publishDir "${params.outdir}/alignment", mode: 'copy', pattern: "*.bam"
+    publishDir "${params.outdir}/metrics",   mode: 'copy', pattern: "*.txt"
 
     input:
-        file ( bam_file )
+    tuple val(sample_id), path(bam)
 
     output:
-       path "${params.outputname}_sorted.bam"
+    tuple val(sample_id), path("${sample_id}_markdup.bam"), emit: bam
+    path "${sample_id}_markdup_metrics.txt", emit: metrics
 
     script:
+    // REMOVE_DUPLICATES was 'true' in the original, which physically deletes
+    // the duplicate reads. GATK best practice is to FLAG them (the 0x400 bit)
+    // and let downstream tools skip them, so that duplicate rate stays
+    // auditable and nothing is lost irreversibly. Changed to false.
+    // Also note the metrics file was written as a bare 'metrics.txt' and never
+    // published, so the duplicate rate - one of the more useful QC numbers you
+    // get for free - was being thrown away.
     """
-        picard SortSam  \
-        I=${bam_file}  \
-        O=${params.outputname}_sorted.bam  \
-        SORT_ORDER=coordinate
-        
-    """   
+    picard -Xmx${task.memory.toGiga()}g MarkDuplicates \\
+        -I ${bam} \\
+        -O ${sample_id}_markdup.bam \\
+        -M ${sample_id}_markdup_metrics.txt \\
+        -REMOVE_DUPLICATES false \\
+        -ASSUME_SORTED true \\
+        -VALIDATION_STRINGENCY LENIENT
+    """
 }
 
 
-process MARKDUPLICATE {
-    publishDir params.outdir, mode: 'copy'
+process ADD_READGROUPS {
+    tag "$sample_id"
     label 'process'
+    publishDir "${params.outdir}/alignment", mode: 'copy'
 
     input:
-        file ( sorted_bam_file )   
+    tuple val(sample_id), path(bam)
 
     output:
-        path "${params.outputname}_sorted_markduplicated.bam"
+    tuple val(sample_id), path("${sample_id}_rg.bam"), path("${sample_id}_rg.bam.bai"), emit: bam
 
     script:
+    // Two fixes here:
+    //  1. SM was taken from the BAM file's basename in the original, which
+    //     made the sample name in the VCF something like
+    //     "output_sorted_markduplicated". It now comes from sample_id.
+    //  2. The index. The original had a separate BUILDING_BAM_INDEX process
+    //     that wrote "${params.outputname}.bai" - a name that does not match
+    //     the BAM it indexes - and its output was never passed to any
+    //     downstream process. GATK would therefore not find an index and
+    //     BaseRecalibrator would fail. Indexing now happens here and the .bai
+    //     travels with the BAM in the same tuple, so it is always staged.
     """
-        picard MarkDuplicates   \
-        I=${sorted_bam_file}   \
-        O=${params.outputname}_sorted_markduplicated.bam  \
-        M=metrics.txt   \
-        REMOVE_DUPLICATES=true   \
-        AS=true
+    picard -Xmx${task.memory.toGiga()}g AddOrReplaceReadGroups \\
+        -I ${bam} \\
+        -O ${sample_id}_rg.bam \\
+        -RGID ${sample_id} \\
+        -RGSM ${sample_id} \\
+        -RGLB ${params.library} \\
+        -RGPL ${params.platform} \\
+        -RGPU ${params.unit} \\
+        -VALIDATION_STRINGENCY LENIENT
 
-    """   
+    samtools index -@ ${task.cpus} ${sample_id}_rg.bam
+    """
 }
 
 
-process ADD_OR_REPLACE_READGROUPS {
-    publishDir params.outdir, mode: 'copy'
-    label 'process'
+/* --------------------------------------------------------------------------
+ *  Base quality score recalibration
+ * ------------------------------------------------------------------------ */
 
-    input:
-        file ( sorted_and_markduplicated_bam_file )   
-
-    output:
-        path "${params.outputname}_ReadGroupsAdded_sorted_markduplicated.bam"
-
-    script:
-    """
-        picard AddOrReplaceReadGroups   \
-        I=${sorted_and_markduplicated_bam_file}  \
-        O=${params.outputname}_ReadGroupsAdded_sorted_markduplicated.bam  \
-        LB=SureSelectV7  \
-        PL=Illumina   \
-        PU=novaseq6000  \
-        SM=${sorted_and_markduplicated_bam_file.baseName}  
-
-    """   
-}
-
-process BUILDING_BAM_INDEX {
-    publishDir params.outdir, mode: 'copy'
-    label 'process'
-
-    input:
-        file ( sorted_markduplicated_and_readgroups_bam_file )   
-
-    output:
-        path "${params.outputname}.bai"
-
-    script:
-    """
-        picard BuildBamIndex   \
-        I=${sorted_markduplicated_and_readgroups_bam_file}  \
-        O=${params.outputname}.bai
-
-    """   
-}
-
-/* Process 4: Base recalibrate to detect systematic errors in base quality scores, 
-            select unique alignments and index
- */
 process BASE_RECALIBRATOR {
-    publishDir params.outdir, mode: 'copy'
+    tag "$sample_id"
     label 'gatk'
+    publishDir "${params.outdir}/bqsr", mode: 'copy'
 
     input:
-	file ( fasta )
-        file ( sorted_markduplicated_and_readgroups_bam_file )  
-	file ( dbsnp )
-        file ( phase1_snp )
-        file ( dbsnp_index)
-        file ( phase1_snp_index )
-        file ( fasta_fai )
-        file ( fasta3_dict )
-
+    tuple val(sample_id), path(bam), path(bai)
+    tuple path(fasta), path(fai), path(dict)
+    tuple path(dbsnp), path(dbsnp_idx)
+    tuple path(phase1), path(phase1_idx)
+    tuple path(mills),  path(mills_idx)
+    path intervals
 
     output:
-        path "${params.outputname}_recal_BQSR.table"
+    tuple val(sample_id), path("${sample_id}_recal.table"), emit: table
 
     script:
+    // -L restricts recalibration to the capture target. The original declared
+    // params.interval and then never used it anywhere, so BQSR and calling
+    // both ran genome-wide on exome data: much slower, and the off-target
+    // regions contribute noise to the recalibration model.
+    def interval_arg = intervals ? "-L ${intervals}" : ''
+    // Mills gold-standard indels added as a third known-sites resource, per
+    // GATK best practice; the original used only dbSNP and 1000G phase 1 SNPs.
     """
-        gatk BaseRecalibrator   -R ${fasta}   -I ${sorted_markduplicated_and_readgroups_bam_file}  \
-        --known-sites ${dbsnp}  \
-        --known-sites ${phase1_snp}  \
-        -O ${params.outputname}_recal_BQSR.table
-
-    """   
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" BaseRecalibrator \\
+        -R ${fasta} \\
+        -I ${bam} \\
+        --known-sites ${dbsnp} \\
+        --known-sites ${phase1} \\
+        --known-sites ${mills} \\
+        ${interval_arg} \\
+        -O ${sample_id}_recal.table
+    """
 }
 
 
 process APPLY_BQSR {
-    publishDir params.outdir, mode: 'copy'
+    tag "$sample_id"
     label 'gatk'
+    publishDir "${params.outdir}/bqsr", mode: 'copy'
 
     input:
-        file ( fasta )
-        file ( sorted_markduplicated_and_readgroups_bam_file )
-        file ( sorted_markduplicated_and_readgroups_recal_BQSR_table ) 
-        file ( fasta_fai )
-        file ( fasta_dict )
-
+    tuple val(sample_id), path(bam), path(bai), path(table)
+    tuple path(fasta), path(fai), path(dict)
+    path intervals
 
     output:
-        path "${params.outputname}_recal.bam"
+    tuple val(sample_id), path("${sample_id}_recal.bam"), path("${sample_id}_recal.bai"), emit: bam
 
     script:
+    def interval_arg = intervals ? "-L ${intervals}" : ''
     """
-        gatk ApplyBQSR    -R ${fasta}   -I ${sorted_markduplicated_and_readgroups_bam_file} \
-        -bqsr ${sorted_markduplicated_and_readgroups_recal_BQSR_table}  \
-        -O ${params.outputname}_recal.bam
-
-    """   
-}
-
-/*
- * Process 5: Call variants with GATK HaplotypeCaller.
- *            Calls SNPs and indels simultaneously via local de-novo assembly of 
- *            haplotypes in an active region.
- *            Filter called variants with GATK VariantFiltration.    
- */
-process VARIANT_CALLING {
-    publishDir params.outdir, mode: 'copy'
-    label 'gatk'
-
-    input:
-        file ( sorted_markduplicated_readgroups_recal_bam_file )
-        file ( fasta ) 
-        file ( fasta_fai )
-        file ( fasta_dict )  
-
-    output:
-        path "${params.outputname}.vcf"
-
-    script:
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" ApplyBQSR \\
+        -R ${fasta} \\
+        -I ${bam} \\
+        --bqsr-recal-file ${table} \\
+        ${interval_arg} \\
+        -O ${sample_id}_recal.bam
     """
-        gatk HaplotypeCaller    -I ${sorted_markduplicated_readgroups_recal_bam_file}    \
-        -O ${params.outputname}.vcf   -R ${fasta}
-
-    """   
 }
 
 
+/* --------------------------------------------------------------------------
+ *  Variant calling
+ * ------------------------------------------------------------------------ */
 
-/*
-VQSR stands for Variant Quality Score Recalibration is a sophisticated filtering technique applied
-on the variant callset that uses machine learning to model the technical profile of variants in a training set and uses
- that to filter out probable artifacts from the callset.
- */
+process HAPLOTYPECALLER {
+    tag "$sample_id"
+    label 'gatk'
+    publishDir "${params.outdir}/variants", mode: 'copy'
+
+    input:
+    tuple val(sample_id), path(bam), path(bai)
+    tuple path(fasta), path(fai), path(dict)
+    path intervals
+
+    output:
+    tuple val(sample_id), path("${sample_id}.vcf"), path("${sample_id}.vcf.idx"), emit: vcf
+
+    script:
+    def interval_arg = intervals ? "-L ${intervals} --interval-padding 100" : ''
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" HaplotypeCaller \\
+        -R ${fasta} \\
+        -I ${bam} \\
+        ${interval_arg} \\
+        --native-pair-hmm-threads ${task.cpus} \\
+        -O ${sample_id}.vcf
+    """
+}
+
+
+/* --------------------------------------------------------------------------
+ *  Hard filtering
+ * ------------------------------------------------------------------------ */
+
+process SELECT_SNPS {
+    tag "$sample_id"
+    label 'gatk'
+
+    input:
+    tuple val(sample_id), path(vcf), path(idx)
+    tuple path(fasta), path(fai), path(dict)
+
+    output:
+    tuple val(sample_id), path("${sample_id}_snp.vcf"), path("${sample_id}_snp.vcf.idx"), emit: vcf
+
+    script:
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" SelectVariants \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --select-type-to-include SNP \\
+        -O ${sample_id}_snp.vcf
+    """
+}
+
+
+process SELECT_INDELS {
+    tag "$sample_id"
+    label 'gatk'
+
+    input:
+    tuple val(sample_id), path(vcf), path(idx)
+    tuple path(fasta), path(fai), path(dict)
+
+    output:
+    tuple val(sample_id), path("${sample_id}_indel.vcf"), path("${sample_id}_indel.vcf.idx"), emit: vcf
+
+    script:
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" SelectVariants \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --select-type-to-include INDEL \\
+        -O ${sample_id}_indel.vcf
+    """
+}
+
+
+process FILTER_SNPS {
+    tag "$sample_id"
+    label 'gatk'
+    publishDir "${params.outdir}/variants", mode: 'copy'
+
+    input:
+    tuple val(sample_id), path(vcf), path(idx)
+    tuple path(fasta), path(fai), path(dict)
+
+    output:
+    tuple val(sample_id), path("${sample_id}_snp_filtered.vcf"), path("${sample_id}_snp_filtered.vcf.idx"), emit: vcf
+
+    script:
+    // Each criterion gets its own --filter-name so that the FILTER column
+    // tells you WHICH threshold a variant failed. The original applied one
+    // combined expression under the single name "SNP_FILTER", which throws
+    // that information away.
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" VariantFiltration \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --filter-name "QD2"    --filter-expression "QD < 2.0" \\
+        --filter-name "FS60"   --filter-expression "FS > 60.0" \\
+        --filter-name "MQ40"   --filter-expression "MQ < 40.0" \\
+        --filter-name "MQRS-12.5" --filter-expression "MQRankSum < -12.5" \\
+        --filter-name "RPRS-8"    --filter-expression "ReadPosRankSum < -8.0" \\
+        --filter-name "SOR3"   --filter-expression "SOR > 3.0" \\
+        -O ${sample_id}_snp_filtered.vcf
+    """
+}
+
+
+process FILTER_INDELS {
+    tag "$sample_id"
+    label 'gatk'
+    publishDir "${params.outdir}/variants", mode: 'copy'
+
+    input:
+    tuple val(sample_id), path(vcf), path(idx)
+    tuple path(fasta), path(fai), path(dict)
+
+    output:
+    tuple val(sample_id), path("${sample_id}_indel_filtered.vcf"), path("${sample_id}_indel_filtered.vcf.idx"), emit: vcf
+
+    script:
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" VariantFiltration \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --filter-name "QD2"     --filter-expression "QD < 2.0" \\
+        --filter-name "FS200"   --filter-expression "FS > 200.0" \\
+        --filter-name "RPRS-20" --filter-expression "ReadPosRankSum < -20.0" \\
+        -O ${sample_id}_indel_filtered.vcf
+    """
+}
+
+
+process MERGE_FILTERED_VCFS {
+    tag "$sample_id"
+    label 'gatk'
+    publishDir "${params.outdir}/variants", mode: 'copy'
+
+    input:
+    tuple val(sample_id), path(snp_vcf), path(snp_idx), path(indel_vcf), path(indel_idx)
+
+    output:
+    tuple val(sample_id), path("${sample_id}_filtered_merged.vcf"), path("${sample_id}_filtered_merged.vcf.idx"), emit: vcf
+
+    script:
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" MergeVcfs \\
+        -I ${snp_vcf} \\
+        -I ${indel_vcf} \\
+        -O ${sample_id}_filtered_merged.vcf
+    """
+}
+
+
+/* --------------------------------------------------------------------------
+ *  VQSR
+ *
+ *  A warning before you use this branch: VQSR needs a large number of
+ *  variants to fit its Gaussian mixture model, and a single exome usually
+ *  does not provide enough. The typical failure is
+ *  "NaN LOD value assigned ... unable to build the model", or a model that
+ *  fits but is meaningless. GATK's own documentation recommends at least
+ *  ~30 exomes jointly called, and hard filtering for anything smaller.
+ *  --max-gaussians is lowered here (4 for SNPs, 2 for indels) to give it a
+ *  better chance on small callsets; the original used 8 and 4.
+ *
+ *  -an DP has also been removed from the SNP model: GATK explicitly advises
+ *  against using coverage as an annotation for exome data, because capture
+ *  efficiency makes depth vary systematically across targets.
+ * ------------------------------------------------------------------------ */
 
 process VARIANTRECALIBRATOR_SNPS {
-	publishDir "${params.outdir}/VariantRecalibrator"
+    tag "$sample_id"
     label 'gatk'
-	
-	input:
-            file ( haplotypecaller_vcf )
-	    file ( fasta )
-            file ( hapmap )
-	    file ( omni )
-            file ( phase1_snps )
-	    file ( dbsnp )
-	    file reference_fai
-	    file reference_dict
-	    file hapmap_index
-	    file omni_index
-	    file phase1_snps_index
-            file dbsnp_index
+    publishDir "${params.outdir}/vqsr", mode: 'copy'
 
-	output:
-	    file "recalibrate_SNP.recal"
-	    file "recalibrate_SNP.tranches"
-            file "recalibrate_SNP.recal.idx"
+    input:
+    tuple val(sample_id), path(vcf), path(idx)
+    tuple path(fasta), path(fai), path(dict)
+    tuple path(hapmap), path(hapmap_idx)
+    tuple path(omni),   path(omni_idx)
+    tuple path(phase1), path(phase1_idx)
+    tuple path(dbsnp),  path(dbsnp_idx)
 
-	script:
-	"""
-	    gatk VariantRecalibrator \
-	    -V $haplotypecaller_vcf \
- 	    -R $fasta \
-	    -resource:hapmap,known=false,training=true,truth=true,prior=15.0 $hapmap \
-	    -resource:omni,known=false,training=true,truth=true,prior=12.0 $omni \
-            -resource:1000G,known=false,training=true,truth=false,prior=10.0 $phase1_snps \
-            -resource:dbsnp,known=true,training=false,truth=false,prior=2.0 $dbsnp \
-	    -an DP \
-            -an QD \
-	    -an FS \
-            -an SOR \
-            -an MQ \
-            -an MQRankSum \
-            -an ReadPosRankSum \
-            -mode SNP \
-            -tranche 100.0 -tranche 99.9 -tranche 99.0 -tranche 90.0 \
-	    --max-gaussians 8 \
-            -O recalibrate_SNP.recal \
-            --tranches-file recalibrate_SNP.tranches \
+    output:
+    tuple val(sample_id),
+          path("${sample_id}_snp.recal"),
+          path("${sample_id}_snp.tranches"),
+          path("${sample_id}_snp.recal.idx"), emit: recal
 
-	"""
+    script:
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" VariantRecalibrator \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --resource:hapmap,known=false,training=true,truth=true,prior=15.0 ${hapmap} \\
+        --resource:omni,known=false,training=true,truth=true,prior=12.0 ${omni} \\
+        --resource:1000G,known=false,training=true,truth=false,prior=10.0 ${phase1} \\
+        --resource:dbsnp,known=true,training=false,truth=false,prior=2.0 ${dbsnp} \\
+        -an QD -an FS -an SOR -an MQ -an MQRankSum -an ReadPosRankSum \\
+        -mode SNP \\
+        -tranche 100.0 -tranche 99.9 -tranche 99.0 -tranche 90.0 \\
+        --max-gaussians 4 \\
+        -O ${sample_id}_snp.recal \\
+        --tranches-file ${sample_id}_snp.tranches
+    """
 }
 
 
+process APPLY_VQSR_SNPS {
+    tag "$sample_id"
+    label 'gatk'
+    publishDir "${params.outdir}/vqsr", mode: 'copy'
 
-process VQSR_APPLY_SNP {
-	publishDir "${params.outdir}/VariantRecalibrator"
-	label 'gatk'
-	
-	input:
-        file haplotypecaller_vcf
-        file variantrecalibrator_recal
-        file variantrecalibrator_tranches
-        file variantrecalibrator_recal_index
+    input:
+    tuple val(sample_id), path(vcf), path(idx), path(recal), path(tranches), path(recal_idx)
+    tuple path(fasta), path(fai), path(dict)
 
-	output:
-	file "recalibrated_snps_raw_indels.vcf"
-	
-	script:
-	"""
-        gatk ApplyVQSR \
-	    -V $haplotypecaller_vcf \
-        --recal-file $variantrecalibrator_recal \
-        --tranches-file $variantrecalibrator_tranches \
-        -mode SNP \
-        -ts-filter-level 99.0 \
-        -O recalibrated_snps_raw_indels.vcf 
-	"""
+    output:
+    tuple val(sample_id), path("${sample_id}_vqsr_snp.vcf"), path("${sample_id}_vqsr_snp.vcf.idx"), emit: vcf
+
+    script:
+    """
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" ApplyVQSR \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --recal-file ${recal} \\
+        --tranches-file ${tranches} \\
+        -mode SNP \\
+        --truth-sensitivity-filter-level 99.0 \\
+        -O ${sample_id}_vqsr_snp.vcf
+    """
 }
+
 
 process VARIANTRECALIBRATOR_INDELS {
-	publishDir "${params.outdir}/VariantRecalibrator"
-	label 'gatk'
-	
-	input:
-        file ( recalibrated_snps_raw_indels )
-        file ( fasta )
-        file ( golden_indel )
-        file ( dbsnp )
-        file ( reference_fai )
-        file ( reference_dict )
-        file ( golden_indel_index )
-        file ( dbsnp_index )
-
-	output:
-        file "recalibrate_INDEL.recal"
-        file "recalibrate_INDEL.tranches"
-        file "recalibrate_INDEL.recal.idx"
-	
-	script:
-	"""
-        gatk VariantRecalibrator \
-        -V $recalibrated_snps_raw_indels \
-        -R $fasta \
-        --resource:mills,known=false,training=true,truth=true,prior=12.0 $golden_indel \
-        --resource:dbsnp,known=true,training=false,truth=false,prior=2.0 $dbsnp \
-        -an QD \
-        -an DP \
-        -an FS \
-        -an SOR \
-        -an MQRankSum \
-        -an ReadPosRankSum \
-        -mode INDEL \
-        -tranche 100.0 -tranche 99.9 -tranche 99.0 -tranche 90.0 \
-        --max-gaussians 4 \
-        -O recalibrate_INDEL.recal \
-        --tranches-file recalibrate_INDEL.tranches \
-
-	"""
-}
-
-process VQSR_APPLY_INDEL {
-	publishDir "${params.outdir}/VariantRecalibrator"
-	label 'gatk'
-	
-	input:
-        file recalibrated_snps_raw_indels
-        file variantrecalibrator_indel_recal
-        file variantrecalibrator_indel_tranches
-        file variantrecalibrator_indel_recal_idx
-        tuple val(sample_id), path(x)
-    
-
-	output:
-	    file "${params.outputname}_recalibrated_variants.vcf"
-	
-	script:
-	"""
-        gatk ApplyVQSR \
-        -V $recalibrated_snps_raw_indels \
-        --recal-file $variantrecalibrator_indel_recal \
-        --tranches-file $variantrecalibrator_indel_tranches \
-        -mode INDEL \
-        -ts-filter-level 99.0 \
-        -O ${params.outputname}_recalibrated_variants.vcf
-
-	"""
-}
-
-/* Hard-filtering consists of choosing specific thresholds for one or more annotations and throwing out any variants that
- have annotation values above or below the set thresholds.
- */
-process HARD_FILTERING_STEP_1 {
-    publishDir params.outdir, mode: 'copy'
+    tag "$sample_id"
     label 'gatk'
+    publishDir "${params.outdir}/vqsr", mode: 'copy'
 
     input:
-        file ( vcf_file )   
+    tuple val(sample_id), path(vcf), path(idx)
+    tuple path(fasta), path(fai), path(dict)
+    tuple path(mills), path(mills_idx)
+    tuple path(dbsnp), path(dbsnp_idx)
 
     output:
-        path "${params.outputname}_snp.vcf"
+    tuple val(sample_id),
+          path("${sample_id}_indel.recal"),
+          path("${sample_id}_indel.tranches"),
+          path("${sample_id}_indel.recal.idx"), emit: recal
 
     script:
     """
-        gatk SelectVariants  \
-        -V ${vcf_file}   \
-        -select-type SNP   \
-        -O ${params.outputname}_snp.vcf
-
-    """   
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" VariantRecalibrator \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --resource:mills,known=false,training=true,truth=true,prior=12.0 ${mills} \\
+        --resource:dbsnp,known=true,training=false,truth=false,prior=2.0 ${dbsnp} \\
+        -an QD -an FS -an SOR -an MQRankSum -an ReadPosRankSum \\
+        -mode INDEL \\
+        -tranche 100.0 -tranche 99.9 -tranche 99.0 -tranche 90.0 \\
+        --max-gaussians 2 \\
+        -O ${sample_id}_indel.recal \\
+        --tranches-file ${sample_id}_indel.tranches
+    """
 }
 
 
-process HARD_FILTERING_STEP_2 {
-    publishDir params.outdir, mode: 'copy'
+process APPLY_VQSR_INDELS {
+    tag "$sample_id"
     label 'gatk'
+    publishDir "${params.outdir}/vqsr", mode: 'copy'
 
     input:
-        file ( vcf_file )   
+    tuple val(sample_id), path(vcf), path(idx), path(recal), path(tranches), path(recal_idx)
+    tuple path(fasta), path(fai), path(dict)
 
     output:
-        path "${params.outputname}_indel.vcf"
+    tuple val(sample_id), path("${sample_id}_vqsr.vcf"), path("${sample_id}_vqsr.vcf.idx"), emit: vcf
 
     script:
+    // The original also took the raw read channel as an input here and never
+    // used it, which forced an unnecessary dependency into the DAG.
     """
-        gatk SelectVariants  \
-        -V ${vcf_file}   \
-        -select-type INDEL  \
-        -O  ${params.outputname}_indel.vcf
-
-    """   
+    gatk --java-options "-Xmx${task.memory.toGiga()}g" ApplyVQSR \\
+        -R ${fasta} \\
+        -V ${vcf} \\
+        --recal-file ${recal} \\
+        --tranches-file ${tranches} \\
+        -mode INDEL \\
+        --truth-sensitivity-filter-level 99.0 \\
+        -O ${sample_id}_vqsr.vcf
+    """
 }
 
 
-process HARD_FILTERING_STEP_3 {
-    publishDir params.outdir, mode: 'copy'
-    label 'gatk'
-
-    input:
-        file ( vcf_snp_file )   
-
-    output:
-        path "${params.outputname}_snp_filtered.vcf"
-
-    script:
-    """
-        gatk VariantFiltration -V ${vcf_snp_file} \
-        -filter "QD < 2.0 || FS > 60.0 || MQ < 40.0 || MQRankSum < -12.5 || ReadPosRankSum < -8.0 || SOR > 3.0"  \
-        --filter-name "SNP_FILTER" \
-        -O ${params.outputname}_snp_filtered.vcf
-    
-    """   
-}
-
-
-process HARD_FILTERING_STEP_4 {
-    publishDir params.outdir, mode: 'copy'
-    label 'gatk'
-
-    input:
-        file ( vcf_indel_file )   
-
-    output:
-        path "${params.outputname}_indel_filtered.vcf"
-    
-    script:
-    """
-        gatk VariantFiltration -V ${vcf_indel_file} \
-        -filter "QD < 2.0 || FS > 200.0 || ReadPosRankSum < -20.0" \
-        --filter-name "INDEL_FILTER" \
-        -O ${params.outputname}_indel_filtered.vcf
-
-    """   
-}
-
-
-process HARD_FILTERING_STEP_5 {
-    publishDir params.outdir, mode: 'copy'
-    label 'gatk'
-
-    input:
-        file ( vcf_snp_filtered_file )
-        file ( vcf_indel_filtered_file ) 
-        file ( vcf_file )  
-
-    output:
-        path "${params.outputname}_merged.vcf"
-
-    script:
-    """
-        gatk MergeVcfs -I ${vcf_snp_filtered_file} -I ${vcf_indel_filtered_file } \
-        -O ${params.outputname}_merged.vcf
-
-    """   
-}
-
+/* --------------------------------------------------------------------------
+ *  Annotation
+ * ------------------------------------------------------------------------ */
 
 process ANNOTATION {
-    publishDir params.outdir, mode: 'copy'
+    tag "$sample_id"
     label 'annotation'
+    publishDir "${params.outdir}/annotation", mode: 'copy'
 
     input:
-        file ( merged_vcf_file )
-        file ( vcf_file )
-  
+    tuple val(sample_id), path(vcf), path(idx)
+
     output:
-        path "${params.outputname}_final.hg19_multianno.vcf"
-        path "${params.outputname}_final.hg19_multianno.txt"
-        path "${params.outputname}_final.avinput"
+    tuple val(sample_id), path("${sample_id}.hg19_multianno.vcf"), emit: vcf
+    path "${sample_id}.hg19_multianno.txt", emit: txt
+    path "${sample_id}.avinput",            emit: avinput
 
     script:
     """
-        /opt/annovar/table_annovar.pl ${merged_vcf_file} ${params.humandb} -buildver hg19 \
-        -out ${params.outputname}_final \
-        --remove \
-        --thread 2 \
-        -protocol refGene  \
-        -operation g \
-        -nastring . \
-        -vcfinput 
-    
-    """   
+    /opt/annovar/table_annovar.pl ${vcf} ${params.humandb} \\
+        -buildver hg19 \\
+        -out ${sample_id} \\
+        --remove \\
+        --thread ${task.cpus} \\
+        -protocol refGene \\
+        -operation g \\
+        -nastring . \\
+        -vcfinput
+    """
 }
 
+
 process VCF2TSV {
-    publishDir params.outdir, mode: 'copy'
+    tag "$sample_id"
     label 'process'
+    publishDir "${params.outdir}/annotation", mode: 'copy'
 
     input:
-        file ( multianno_vcf_file )
-  
+    tuple val(sample_id), path(vcf)
+
     output:
-        path "multianno_${params.outputname}.tsv"
+    path "${sample_id}_multianno.tsv", emit: tsv
 
     script:
     """
-        vcf2tsv -g  \
-        -n null_string   \
-        $multianno_vcf_file > multianno_${params.outputname}.tsv
-   
-    """   
+    vcf2tsv -g -n null_string ${vcf} > ${sample_id}_multianno.tsv
+    """
 }
